@@ -28,11 +28,11 @@ GitHub push ──> CodePipeline q7-bot-pipeline ──> CodeBuild (tests, image
 | Webhook secret | SSM SecureString `<prefix>/WEBHOOK_SECRET` | Made by `set-webhook`; also keys the web UI |
 | Allowed chat ID | SSM String `<prefix>/CHAT_ID` | Copied into the Lambda env var `TELEGRAM_CHAT_ID` at deploy |
 | Kiro API key | SSM SecureString `<prefix>/KIRO_API_KEY` | Read only by the `/code` runtime |
-| Chat model ID | SSM String `<prefix>/MODEL_ID` | Edit any time; applies on the next cold start |
+| Chat model ID | SSM String `<prefix>/MODEL_ID` | Set by `/model`; warm Lambdas re-read it within 60s |
 
 `<prefix>` is `/q7bot` for this deployment. Each role can read only the parameters it needs: the webhook
-reads TELEGRAM_TOKEN, WEBHOOK_SECRET and MODEL_ID; the worker reads TELEGRAM_TOKEN; the runtime reads
-KIRO_API_KEY. A changed CHAT_ID takes effect on the next pipeline run (it is copied at deploy time).
+reads TELEGRAM_TOKEN, WEBHOOK_SECRET and MODEL_ID and may write only MODEL_ID; the worker reads TELEGRAM_TOKEN;
+the runtime reads KIRO_API_KEY. A changed CHAT_ID takes effect on the next pipeline run (it is copied at deploy time).
 
 ## Commands
 
@@ -42,10 +42,37 @@ KIRO_API_KEY. A changed CHAT_ID takes effect on the next pipeline run (it is cop
 - `/delete <id>`  remove an item by its 8-character id
 - `/web`  one-time sign-in link to the browse site
 - `/code <task>`  run a Kiro job; reply to a result with `/code <more>` to continue, `/code end` to close
+- `/model`  list the chat models with prices; `/model <name>` switches (`minimax`, `kimi`, `glm`)
+- `/usage`  replies, tokens and cost per model this month and last month, plus `/code` jobs and minutes
 - `/help`  list the commands (also `/start`)
 - Any other text goes to the chat model.
 
 Items live in DynamoDB (`chat` + `id`), kept if the stack is deleted.
+
+## Chat models and usage
+
+| `/model` name | Model | Bedrock ID | USD per 1M tokens in / out | Typical reply* |
+|---|---|---|---|---|
+| `minimax` (default) | MiniMax M2.5 | `minimax.minimax-m2.5` | $0.30 / $1.20 | $0.0011 |
+| `glm` | GLM 5 | `zai.glm-5` | $1.00 / $3.20 | $0.0031 |
+| `kimi` | Kimi K3 | `global.moonshotai.kimi-k3` (global inference profile) | $3.00 / $15.00 | $0.0135 |
+
+\*500 input and 800 output tokens. Prices are on-demand standard tier, checked 2026-12-14. MiniMax and
+GLM are from the AWS Price List API. Kimi K3 is not in it yet, so its price is a third-party listing for
+the global profile (the `us.` profile is listed 10% higher); check it on the Bedrock pricing page.
+GLM 5.3 and 5.4 are listed in us-east-1 but this account gets "not available for this account", so `glm`
+is GLM 5. The catalogue is `src/models.py`; add a model there after checking it answers in us-east-1.
+
+`/model <name>` overwrites SSM `<prefix>/MODEL_ID` (the only parameter the webhook may write) and replies
+with the new ID and price. The stack created that parameter with the `ModelId` template value; a later
+deploy changes it back only if you change `ModelId` itself.
+
+Every chat reply adds its tokens to a counter in the items table: `chat = _usage#<chat id>`,
+`id = <YYYY-MM>#<model id>`, with `calls`, `inputTokens`, `outputTokens` and `usd` (atomic `ADD`, so
+concurrent replies are not lost). `usd` uses the price in force that day, so later price edits do not
+rewrite history. `/code` jobs are counted under `kiro-cli` as `calls` and `seconds` only: Kiro does not
+report tokens or credits in headless mode, and credits are billed by your Kiro plan. A failed counter
+update is logged and never stops a reply. Counters are not deleted; each is one small item per month.
 
 ## /code (Kiro on AgentCore)
 
@@ -140,7 +167,7 @@ One-time setup, by hand:
 
 - `infra/`    `template.yaml` (the app stack) and `pipeline.yaml` (CodePipeline, ECR, deploy roles)
 - `src/`      Lambda code: `lambda_function.py` (webhook), `worker.py` (/code), `tgapi.py` (Telegram),
-              `store.py` (DynamoDB and SSM), `web.py` (web UI)
+              `store.py` (DynamoDB and SSM), `models.py` (chat model catalogue and prices), `web.py` (web UI)
 - `runtime/`  Kiro container for AgentCore: `Dockerfile`, `server.py`, `agent/code.json`, `steering/code.md`
 - `tests/`    offline unit tests: `python -m unittest discover -s webhook/tests` (from the repo root)
 - `scripts/`  `deploy.py set-webhook`
@@ -162,7 +189,7 @@ There is no Secrets Manager secret, NAT gateway, WAF or load balancer.
 
 | Action | What bills | Cost each |
 |---|---|---|
-| Chat message (500 tokens in, 800 out) | MiniMax M2.5: $0.30 in / $1.20 out per 1M tokens; Lambda 256 MB about 1 s | about $0.001 |
+| Chat message (500 tokens in, 800 out) | the model's tokens (see Chat models: $0.0011 MiniMax, $0.0031 GLM 5, $0.0135 Kimi K3); Lambda 256 MB about 1 s | $0.001 to $0.014 |
 | `/code` job | AgentCore runtime (Arm, V2): $0.1276/vCPU-hour + $0.0169/GB-hour, per second; worker Lambda 256 MB for the job's length | $0.0005 to $0.015 |
 | `/code` output files | S3 $0.025/GB-month (deleted after 90 days); CloudFront $0.12/GB + $0.012 per 10k requests | under $0.001 |
 | `/save`, `/list`, `/search` | DynamoDB on-demand: $0.71 per 1M writes, $0.1425 per 1M reads | under $0.00001 |
@@ -188,7 +215,8 @@ are done to keep it at the low end.
 | **Total** | | **about $0.23** |
 
 Almost all of it is the one-off deploys while `/code` was built. A typical month of light use
-(300 chat messages, 30 `/code` jobs, 4 deploys) comes to roughly $0.40 to $1.00.
+(300 chat messages, 30 `/code` jobs, 4 deploys) comes to roughly $0.40 to $1.00 on MiniMax M2.5, or about
+$4.20 to $4.70 if every message used Kimi K3. `/usage` shows the actual chat spend.
 
 To see actual cost per resource, activate the `app` tag as a cost allocation tag in the Billing console
 (Cost allocation tags), then filter Cost Explorer by `app = kirobot`. Tags apply from activation onwards.

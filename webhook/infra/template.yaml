@@ -105,10 +105,15 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/TELEGRAM_TOKEN"
                   - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/WEBHOOK_SECRET"
                   - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/MODEL_ID"
+              # /model writes the chat model ID, and nothing else.
+              - Effect: Allow
+                Action: ssm:PutParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/MODEL_ID"
               - Effect: Allow
                 Action:
                   - dynamodb:PutItem
                   - dynamodb:GetItem
+                  - dynamodb:UpdateItem
                   - dynamodb:Query
                   - dynamodb:DeleteItem
                 Resource: !GetAtt ItemsTable.Arn
@@ -127,6 +132,8 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/*"
                   - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                  # global.* inference profiles route to foundation models with an empty Region in the ARN.
+                  - !Sub "arn:${AWS::Partition}:bedrock:::foundation-model/*"
 
   Function:
     Type: AWS::Lambda::Function
@@ -360,7 +367,7 @@ Resources:
                 Action: ssm:GetParameter
                 Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/TELEGRAM_TOKEN"
               - Effect: Allow
-                Action: dynamodb:PutItem
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem]
                 Resource: !GetAtt ItemsTable.Arn
               - Effect: Allow
                 Action: bedrock-agentcore:InvokeAgentRuntime

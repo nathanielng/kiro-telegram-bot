@@ -132,12 +132,14 @@ class CutNoteTests(unittest.TestCase):
     def test_chat_reply_says_when_the_model_hit_its_limit(self):
         r = {"output": {"message": {"content": [{"text": "partial"}]}}, "stopReason": "max_tokens"}
         with mock.patch.object(lambda_function.store, "param", return_value="m"), \
+                mock.patch.object(lambda_function.store, "add_usage"), \
                 mock.patch.object(lambda_function.bedrock, "converse", return_value=r):
-            self.assertIn("reply cut", lambda_function.chat_reply("hi"))
+            self.assertIn("reply cut", lambda_function.chat_reply("42", "hi"))
         r["stopReason"] = "end_turn"
         with mock.patch.object(lambda_function.store, "param", return_value="m"), \
+                mock.patch.object(lambda_function.store, "add_usage"), \
                 mock.patch.object(lambda_function.bedrock, "converse", return_value=r):
-            self.assertEqual(lambda_function.chat_reply("hi"), "partial")
+            self.assertEqual(lambda_function.chat_reply("42", "hi"), "partial")
 
     def test_code_reply_keeps_up_to_8000_characters_and_marks_a_cut(self):
         text = worker.format_reply({"reply": "y" * 7000, "files": []}, "d")

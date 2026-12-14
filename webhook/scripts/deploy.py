@@ -52,7 +52,9 @@ def set_webhook() -> None:
     menu = [("save", "Save text or a URL, with #tags"), ("list", "Show the newest items"),
             ("search", "Find items containing all words"), ("delete", "Delete an item by id"),
             ("web", "One-time link to browse items"),
-            ("code", "Run a coding task with Kiro (reply to continue)"), ("help", "Show the commands")]
+            ("code", "Run a coding task with Kiro (reply to continue)"),
+            ("model", "Show or change the chat model"), ("usage", "Tokens and cost per model"),
+            ("help", "Show the commands")]
     data = json.dumps({"commands": [{"command": c, "description": d} for c, d in menu]}).encode()
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/setMyCommands", data,
                                  {"Content-Type": "application/json"})

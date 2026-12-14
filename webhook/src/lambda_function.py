@@ -2,10 +2,12 @@
 import hmac
 import json
 import os
+import time
 import uuid
 
 import boto3
 
+import models
 import store
 import web
 from tgapi import send, while_typing
@@ -25,6 +27,8 @@ HELP = (
     "/web - one-time link to browse your items on the web\n"
     "/code <task> - run a coding task with Kiro (reply to a result to continue it)\n"
     "/code end - reply to a result to close that session\n"
+    "/model [name] - show or change the chat model\n"
+    "/usage - tokens and cost per model, this month and last\n"
     "/help - show this message\n\n"
     "Any other text is sent to the AI model."
 )
@@ -34,7 +38,59 @@ def line(i):
     return f"{i['id']}  {i['text'][:200]}"
 
 
+def model_command(arg):
+    current = store.param("MODEL_ID", max_age=60)
+    if not arg:
+        lines = [f"Current model: {current}", "", "Change it with /model <name>:"]
+        for alias, m in models.MODELS.items():
+            mark = " (current)" if m["id"] == current else ""
+            lines.append(f"{alias}: {m['name']}{mark}, {models.price_line(m)}")
+        return "\n".join(lines)
+    alias, m = models.find(arg)
+    if m is None:
+        return f"Unknown model {arg!r}. Choose one of: {', '.join(models.MODELS)}"
+    if m["id"] == current:
+        return f"Already using {m['name']} ({m['id']})."
+    store.set_param("MODEL_ID", m["id"])
+    return (f"Model changed to {m['name']}.\nModel ID: {m['id']}\nPrice: {models.price_line(m)}"
+            + ("" if m["source"] == "AWS Price List API" else f"\nPrice source: {m['source']}."))
+
+
+def month_offset(months_back):
+    y, mo = time.gmtime().tm_year, time.gmtime().tm_mon - months_back
+    while mo < 1:
+        y, mo = y - 1, mo + 12
+    return f"{y:04d}-{mo:02d}"
+
+
+def usage_command(chat):
+    out = []
+    for label, month in (("This month", month_offset(0)), ("Last month", month_offset(1))):
+        rows = store.usage(chat, month)
+        out.append(f"{label} ({month}):")
+        if not rows:
+            out.append("  nothing yet")
+            continue
+        total = 0.0
+        for model, i in sorted(rows.items()):
+            if model == "kiro-cli":
+                out.append(f"  /code (Kiro): {int(i.get('calls', 0))} jobs, {int(i.get('seconds', 0)) // 60} min. "
+                           "Kiro credits are billed by your Kiro plan")
+                continue
+            usd = float(i.get("usd", 0))
+            total += usd
+            name = (models.by_id(model) or {}).get("name", model)
+            out.append(f"  {name}: {int(i.get('calls', 0))} replies, {int(i.get('inputTokens', 0)):,} in / "
+                       f"{int(i.get('outputTokens', 0)):,} out tokens, ${usd:.4f}")
+        out.append(f"  Chat total: ${total:.4f}")
+    return "\n".join(out)
+
+
 def command(chat, cmd, arg, host):
+    if cmd == "/model":
+        return model_command(arg)
+    if cmd == "/usage":
+        return usage_command(chat)
     if cmd == "/save":
         return f"Saved {store.save(chat, arg)['id']}" if arg else "Usage: /save <text or url> #tags"
     if cmd == "/list":
@@ -83,16 +139,27 @@ def code_command(chat, arg, msg):
         "Working on it, I will message you when done."
 
 
-def chat_reply(text):
+def chat_reply(chat, text):
+    model = store.param("MODEL_ID", max_age=60)
     r = bedrock.converse(
-        modelId=store.param("MODEL_ID"),
+        modelId=model,
         messages=[{"role": "user", "content": [{"text": text}]}],
         inferenceConfig={"maxTokens": 4096})
+    record_usage(chat, model, r.get("usage") or {})
     parts = r["output"]["message"]["content"]
     text = "".join(p.get("text", "") for p in parts) or "(empty reply)"
     if r.get("stopReason") == "max_tokens":
         text += "\n\n(reply cut: the model reached its length limit)"
     return text
+
+
+def record_usage(chat, model, u):
+    """Count tokens and cost. Never lets a metering problem stop the reply."""
+    try:
+        t_in, t_out = int(u.get("inputTokens", 0)), int(u.get("outputTokens", 0))
+        store.add_usage(chat, model, tokens_in=t_in, tokens_out=t_out, usd=models.cost(model, t_in, t_out))
+    except Exception as e:
+        print(f"usage not recorded: {type(e).__name__}: {e}")
 
 
 def webhook(event):
@@ -112,7 +179,7 @@ def webhook(event):
             reply = (code_command(chat, arg, msg) if cmd == "/code"
                      else command(chat, cmd, arg, event["requestContext"]["domainName"]))
         else:
-            reply = while_typing(chat, chat_reply, text)
+            reply = while_typing(chat, chat_reply, chat, text)
         send(chat, reply)
     except Exception as e:  # always 200 so Telegram does not retry
         print(f"error: {type(e).__name__}: {e}")

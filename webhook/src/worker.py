@@ -91,6 +91,10 @@ def handler(event, context):
     chat, job, session, prompt = event["chat"], event["job"], event["session"], event["prompt"]
     try:
         result = tgapi.while_typing(chat, run_job, session, job, prompt)
+        try:
+            store.add_usage(chat, "kiro-cli", seconds=float(result.get("seconds") or 0))
+        except Exception as e:  # metering must never stop the reply
+            print(f"usage not recorded: {type(e).__name__}: {e}")
         ids = tgapi.send(chat, format_reply(result, DOMAIN))
     except JobError as e:
         print(f"job {job} failed: {e}")

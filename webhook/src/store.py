@@ -2,6 +2,7 @@
 import os
 import re
 import time
+from decimal import Decimal
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
@@ -14,12 +15,19 @@ _cache = {}
 ID_RE = re.compile(r"[0-9a-z]{8}")
 
 
-def param(name):
-    """Read an SSM parameter once per warm container."""
-    if name not in _cache:
+def param(name, max_age=None):
+    """Read an SSM parameter. Cached per warm container; max_age (seconds) re-reads it after that long."""
+    hit = _cache.get(name)
+    if hit is None or (max_age is not None and time.time() - hit[1] > max_age):
         r = _ssm.get_parameter(Name=f"{PREFIX}/{name}", WithDecryption=True)
-        _cache[name] = r["Parameter"]["Value"]
-    return _cache[name]
+        hit = _cache[name] = (r["Parameter"]["Value"], time.time())
+    return hit[0]
+
+
+def set_param(name, value):
+    """Overwrite a String parameter and update this container's cache."""
+    _ssm.put_parameter(Name=f"{PREFIX}/{name}", Value=value, Type="String", Overwrite=True)
+    _cache[name] = (value, time.time())
 
 
 def new_id():
@@ -96,3 +104,27 @@ def code_session(chat, message_id):
     """The AgentCore session id for a Telegram message id, or None."""
     r = _table.get_item(Key={"chat": _code_pk(chat), "id": str(message_id)})
     return r.get("Item", {}).get("session")
+
+
+# Usage counters, one item per chat, month and model: chat = "_usage#<chat>", id = "<YYYY-MM>#<model>".
+# ADD is atomic, so concurrent replies never lose a count. usd is the cost at the price on the day.
+def _usage_pk(chat):
+    return f"_usage#{chat}"
+
+
+def add_usage(chat, model, calls=1, tokens_in=0, tokens_out=0, usd=None, seconds=0):
+    names, values, parts = {}, {}, []
+    for k, v in (("calls", calls), ("inputTokens", tokens_in), ("outputTokens", tokens_out),
+                 ("seconds", int(round(seconds))), ("usd", None if usd is None else Decimal(str(round(usd, 8))))):
+        if v:
+            names[f"#{k}"], values[f":{k}"] = k, v
+            parts.append(f"#{k} :{k}")
+    _table.update_item(Key={"chat": _usage_pk(chat), "id": f"{time.strftime('%Y-%m', time.gmtime())}#{model}"},
+                       UpdateExpression="ADD " + ", ".join(parts),
+                       ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+
+
+def usage(chat, month):
+    """{model: {calls, inputTokens, outputTokens, usd, seconds}} for one month ("YYYY-MM")."""
+    r = _table.query(KeyConditionExpression=Key("chat").eq(_usage_pk(chat)) & Key("id").begins_with(f"{month}#"))
+    return {i["id"].split("#", 1)[1]: i for i in r["Items"]}
