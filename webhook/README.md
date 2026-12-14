@@ -146,6 +146,53 @@ One-time setup, by hand:
 - `scripts/`  `deploy.py set-webhook`
 - `buildspec.yml`  what CodeBuild runs on each push
 
+## Cost
+
+Estimated on 2026-12-14 from AWS Price List API list prices (Singapore, except Bedrock in us-east-1) and
+the stack's own CloudWatch usage. Prices are before free tier, and free tiers are shared with everything
+else in the account. Kiro credits used by `/code` are billed by your Kiro plan, not by AWS.
+
+**Fixed monthly cost (no messages at all): about $0.05.** Nothing in the stack bills while idle except
+storage: the ECR runtime images (about 0.25 to 0.7 GB at $0.10/GB-month; layers are shared and the
+lifecycle rule keeps 10 images) and a few KB of S3, DynamoDB and logs. Lambda, AgentCore, CloudFront,
+DynamoDB on-demand and CodePipeline V2 charge only per use. The SSM parameters are standard tier (free).
+There is no Secrets Manager secret, NAT gateway, WAF or load balancer.
+
+**Per use**
+
+| Action | What bills | Cost each |
+|---|---|---|
+| Chat message (500 tokens in, 800 out) | MiniMax M2.5: $0.30 in / $1.20 out per 1M tokens; Lambda 256 MB about 1 s | about $0.001 |
+| `/code` job | AgentCore runtime (Arm, V2): $0.1276/vCPU-hour + $0.0169/GB-hour, per second; worker Lambda 256 MB for the job's length | $0.0005 to $0.015 |
+| `/code` output files | S3 $0.025/GB-month (deleted after 90 days); CloudFront $0.12/GB + $0.012 per 10k requests | under $0.001 |
+| `/save`, `/list`, `/search` | DynamoDB on-demand: $0.71 per 1M writes, $0.1425 per 1M reads | under $0.00001 |
+| Deploy without a runtime change | CodeBuild Arm small $0.004/min (about 1 to 2 min) + CodePipeline V2 $0.002 per action-minute | about $0.01 |
+| Deploy with a runtime image rebuild | the same, about 6 to 7 min | about $0.04 |
+
+The `/code` range depends on how long the session lives. The low end (measured: 0.0015 vCPU-hours and
+0.012 GB-hours per job) is a job whose session is closed right away. The high end assumes a 1.5 GB
+session left to the 30-minute idle timeout, if memory keeps billing while idle. Reply `/code end` when you
+are done to keep it at the low end.
+
+**Measured, last 30 days (q7-bot since 2026-11-08, `/code` since 2026-12-14)**
+
+| Item | Usage | Cost |
+|---|---|---|
+| q7-bot Lambda | 34 invocations, 7.2 GB-seconds | $0.0001 |
+| Worker Lambda | 1 invocation, 10 GB-seconds | $0.0002 |
+| Bedrock MiniMax M2.5 | 51 input + 1,680 output tokens | $0.002 |
+| AgentCore runtime | 4 sessions: 0.0058 vCPU-hours, 0.049 GB-hours | $0.0016 |
+| CodeBuild | 30 build minutes (5 builds, 2 failed) | $0.12 |
+| CodePipeline V2 | about 30 action-minutes | $0.06 |
+| ECR, S3, DynamoDB, logs, CloudFront | storage and a few requests | about $0.05 |
+| **Total** | | **about $0.23** |
+
+Almost all of it is the one-off deploys while `/code` was built. A typical month of light use
+(300 chat messages, 30 `/code` jobs, 4 deploys) comes to roughly $0.40 to $1.00.
+
+To see actual cost per resource, activate the `app` tag as a cost allocation tag in the Billing console
+(Cost allocation tags), then filter Cost Explorer by `app = kirobot`. Tags apply from activation onwards.
+
 ## Resource names
 
 `/code` resources use the `ResourcePrefix` parameter (default `kirobot`): worker `kirobot-code-worker`,
