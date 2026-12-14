@@ -106,8 +106,11 @@ Resources:
               - Effect: Allow
                 Action: "lambda:*"
                 Resource:
+                  # ":*" covers qualified ARNs (versions, aliases, $LATEST), e.g. for EventInvokeConfig.
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}:*"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-code-worker"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-code-worker:*"
               - Effect: Allow
                 Action: "s3:GetObject"
                 Resource: !Sub "${ArtifactBucket.Arn}/*"
