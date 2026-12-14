@@ -1,0 +1,16 @@
+{
+  "telegram_bot_name": "<your bot name>",
+  "aws_region": "ap-southeast-1",
+  "aws_profile": "default",
+  "stack_name": "<stack name>",
+  "lambda_function_name": "<function name>",
+  "ssm_prefix": "/<prefix>",
+  "ssm_params": {
+    "model_id": "/<prefix>/MODEL_ID",
+    "telegram_token": "/<prefix>/TELEGRAM_TOKEN"
+  },
+  "model_id_default": "minimax.minimax-m2.5",
+  "telegram_chat_id": "",
+  "bedrock_region": "us-east-1",
+  "table_name": "<table name>"
+}

@@ -1,0 +1,30 @@
+version: 0.2
+# Runs in CodeBuild from the repo root (CodePipeline source artifact).
+# Env vars come from infra/pipeline.yaml. The chat ID is read by CloudFormation from SSM at deploy time.
+phases:
+  install:
+    commands:
+      - pip install --quiet cfn-lint
+  build:
+    commands:
+      - cfn-lint webhook/infra/template.yaml --ignore-checks W3002
+      - python -m compileall -q webhook/src
+      - >-
+        aws cloudformation package
+        --template-file webhook/infra/template.yaml
+        --s3-bucket "$ARTIFACT_BUCKET" --s3-prefix "$APP_STACK"
+        --output-template-file packaged.yaml
+      - >-
+        aws cloudformation deploy
+        --stack-name "$APP_STACK"
+        --template-file packaged.yaml
+        --role-arn "$CFN_ROLE"
+        --capabilities CAPABILITY_IAM
+        --no-fail-on-empty-changeset
+        --parameter-overrides
+        "FunctionName=$FUNCTION_NAME"
+        "SsmPrefix=$SSM_PREFIX"
+        "ChatId=$SSM_PREFIX/CHAT_ID"
+        "TableName=$TABLE_NAME"
+        "BedrockRegion=$BEDROCK_REGION"
+        "ModelId=$MODEL_ID"

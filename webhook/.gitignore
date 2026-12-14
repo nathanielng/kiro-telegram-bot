@@ -1,0 +1,7 @@
+.env
+config.local.json
+*.zip
+build/
+.venv/
+__pycache__/
+packaged.yaml

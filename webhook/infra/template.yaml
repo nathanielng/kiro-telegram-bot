@@ -1,0 +1,147 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Telegram webhook bot on Lambda. Saves notes to DynamoDB, chats via Amazon Bedrock.
+
+Parameters:
+  FunctionName:
+    Type: String
+    Description: Lambda function name.
+  SsmPrefix:
+    Type: String
+    Description: SSM prefix, e.g. /mybot (no trailing slash).
+    AllowedPattern: "^/[A-Za-z0-9_.-]+$"
+  ChatId:
+    # The value passed is an SSM parameter NAME (e.g. /mybot/CHAT_ID). CloudFormation reads the
+    # parameter's value at deploy time, so the chat ID never has to be in git or in a build config.
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: SSM parameter holding the Telegram chat ID that may use the bot.
+  TableName:
+    Type: String
+    Description: DynamoDB table for saved items.
+    Default: bot-items
+  BedrockRegion:
+    Type: String
+    Description: Region for Bedrock calls (may differ from the Lambda region).
+    Default: us-east-1
+  ModelId:
+    Type: String
+    Description: Initial Bedrock model ID (stored in SSM; edit it there later).
+    Default: minimax.minimax-m2.5
+  TimeoutSeconds:
+    Type: Number
+    Default: 60
+
+Resources:
+  ModelIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "${SsmPrefix}/MODEL_ID"
+      Type: String
+      Value: !Ref ModelId
+      Description: Bedrock model ID used by the bot.
+
+  ItemsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: chat, AttributeType: S }
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: chat, KeyType: HASH }
+        - { AttributeName: id, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${FunctionName}"
+      RetentionInDays: 30
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: bot
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/*"
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt ItemsTable.Arn
+              # Inference profiles in the Bedrock region, plus foundation models
+              # in whichever region ends up serving the request.
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/*"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+
+  Function:
+    Type: AWS::Lambda::Function
+    DependsOn: LogGroup
+    Properties:
+      FunctionName: !Ref FunctionName
+      Runtime: python3.13
+      Handler: lambda_function.handler
+      Role: !GetAtt Role.Arn
+      Timeout: !Ref TimeoutSeconds
+      MemorySize: 256
+      Environment:
+        Variables:
+          SSM_PREFIX: !Ref SsmPrefix
+          BEDROCK_REGION: !Ref BedrockRegion
+          TABLE_NAME: !Ref ItemsTable
+          TELEGRAM_CHAT_ID: !Ref ChatId
+      # `aws cloudformation package` zips ../src, uploads it, and rewrites this to an S3 location.
+      Code: ../src
+
+  FunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt Function.Arn
+      AuthType: NONE
+
+  UrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  UrlInvokeFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  FunctionUrl:
+    Value: !GetAtt FunctionUrl.FunctionUrl
+  TableArn:
+    Value: !GetAtt ItemsTable.Arn
+  FunctionArn:
+    Value: !GetAtt Function.Arn
