@@ -34,7 +34,7 @@ Parameters:
     Default: kirobot
     AllowedPattern: "^[a-z][a-z0-9]{1,15}$"
     Description: >-
-      Name prefix for the /code resources (worker, runtime, bucket, CloudFront), so they are easy to
+      Name prefix for the /code resources (worker, runtime, bucket, file server), so they are easy to
       find. Lowercase letters and digits only: AgentCore runtime names do not allow hyphens.
   RuntimeImageUri:
     Type: String
@@ -43,6 +43,21 @@ Parameters:
     Type: String
     Default: kirobot-code-runtime
     Description: ECR repository that holds the runtime image (the runtime role may pull from it).
+  AppsApiId:
+    # The bookmarks app's HTTP API (agentic-bookmarks stack). /kiro/* is added to it, so the browser sends
+    # that app's Cognito session cookie. All four values are SSM parameter names, resolved at deploy time.
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /q7bot/APPS_API_ID
+  AppsUserPoolId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /q7bot/APPS_USER_POOL_ID
+  AppsClientId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /q7bot/APPS_CLIENT_ID
+  AppsAuthUser:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /q7bot/APPS_AUTH_USER
+    NoEcho: true
   KiroTimeoutSeconds:
     Type: Number
     Default: 600
@@ -180,7 +195,8 @@ Resources:
 
   # ================================================================ /code
   # Telegram /code -> webhook Lambda -> CodeWorker (async) -> AgentCore runtime (Kiro CLI)
-  #   -> files copied to ResultsBucket -> served by CloudFront -> links sent back in Telegram.
+  #   -> files copied to the private ResultsBucket -> links sent back in Telegram
+  #   -> AppsFunction serves them at <bookmarks API>/kiro/... to the signed-in bookmarks user only.
 
   ResultsBucket:
     Type: AWS::S3::Bucket
@@ -212,63 +228,6 @@ Resources:
             Resource: [!GetAtt ResultsBucket.Arn, !Sub "${ResultsBucket.Arn}/*"]
             Condition:
               Bool: { "aws:SecureTransport": "false" }
-          - Sid: AllowCloudFrontRead
-            Effect: Allow
-            Principal: { Service: cloudfront.amazonaws.com }
-            Action: s3:GetObject
-            Resource: !Sub "${ResultsBucket.Arn}/*"
-            Condition:
-              StringEquals:
-                "AWS:SourceArn": !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ResultsDistribution}"
-
-  ResultsOac:
-    Type: AWS::CloudFront::OriginAccessControl
-    Properties:
-      OriginAccessControlConfig:
-        Name: !Sub "${ResourcePrefix}-out-oac"
-        OriginAccessControlOriginType: s3
-        SigningBehavior: always
-        SigningProtocol: sigv4
-
-  # Generated pages are served from this domain, so they must not be able to call out: connect-src
-  # and form-action are blocked, which stops a page from sending data anywhere.
-  ResultsHeaders:
-    Type: AWS::CloudFront::ResponseHeadersPolicy
-    Properties:
-      ResponseHeadersPolicyConfig:
-        Name: !Sub "${ResourcePrefix}-out-headers"
-        SecurityHeadersConfig:
-          ContentSecurityPolicy:
-            Override: true
-            ContentSecurityPolicy: "default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'"
-          ContentTypeOptions: { Override: true }
-          ReferrerPolicy: { Override: true, ReferrerPolicy: no-referrer }
-          StrictTransportSecurity: { Override: true, AccessControlMaxAgeSec: 31536000 }
-
-  ResultsDistribution:
-    Type: AWS::CloudFront::Distribution
-    Properties:
-      DistributionConfig:
-        Enabled: true
-        Comment: !Sub "${ResourcePrefix}: /code outputs"
-        PriceClass: PriceClass_200
-        HttpVersion: http2
-        Origins:
-          - Id: results
-            DomainName: !GetAtt ResultsBucket.RegionalDomainName
-            S3OriginConfig: { OriginAccessIdentity: "" }
-            OriginAccessControlId: !GetAtt ResultsOac.Id
-        DefaultCacheBehavior:
-          TargetOriginId: results
-          ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods: [GET, HEAD]
-          CachedMethods: [GET, HEAD]
-          # Managed policy CachingOptimized. Every job writes to a new path, so caching is safe.
-          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-          ResponseHeadersPolicyId: !Ref ResultsHeaders
-          Compress: true
-        ViewerCertificate:
-          CloudFrontDefaultCertificate: true
 
   CodeRuntimeRole:
     Type: AWS::IAM::Role
@@ -393,7 +352,7 @@ Resources:
           SSM_PREFIX: !Ref SsmPrefix
           TABLE_NAME: !Ref ItemsTable
           RUNTIME_ARN: !GetAtt CodeRuntime.AgentRuntimeArn
-          CLOUDFRONT_DOMAIN: !GetAtt ResultsDistribution.DomainName
+          APPS_BASE_URL: !Sub "https://${AppsApiId}.execute-api.${AWS::Region}.amazonaws.com/kiro"
       Code: ../src
 
   CodeWorkerEventConfig:
@@ -403,6 +362,81 @@ Resources:
       Qualifier: $LATEST
       MaximumRetryAttempts: 0   # a retry would start the same Kiro job twice
 
+  # ---------------------------------------------------------------- private file server
+  AppsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ResourcePrefix}-apps"
+      RetentionInDays: 30
+
+  AppsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: apps
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt AppsLogGroup.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${ResultsBucket.Arn}/*"
+              - Effect: Allow   # so a missing key is a 404 rather than a 403
+                Action: s3:ListBucket
+                Resource: !GetAtt ResultsBucket.Arn
+
+  AppsFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: AppsLogGroup
+    Properties:
+      FunctionName: !Sub "${ResourcePrefix}-apps"
+      Description: Serves /code output files to the signed-in bookmarks user only.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: apps.handler
+      Role: !GetAtt AppsRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          RESULTS_BUCKET: !Ref ResultsBucket
+          USER_POOL_ID: !Ref AppsUserPoolId
+          CLIENT_ID: !Ref AppsClientId
+          AUTH_USER: !Ref AppsAuthUser
+      # Built by buildspec.yml: src/apps.py plus pyjwt[crypto] for arm64.
+      Code: ../build/apps
+
+  AppsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref AppsApiId
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt AppsFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  AppsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref AppsApiId
+      RouteKey: "GET /kiro/{proxy+}"
+      Target: !Sub "integrations/${AppsIntegration}"
+
+  AppsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AppsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${AppsApiId}/*/GET/kiro/*"
+
 Outputs:
   FunctionUrl:
     Value: !GetAtt FunctionUrl.FunctionUrl
@@ -410,9 +444,9 @@ Outputs:
     Value: !GetAtt ItemsTable.Arn
   FunctionArn:
     Value: !GetAtt Function.Arn
-  ResultsUrl:
-    Description: Base URL for /code output files
-    Value: !Sub "https://${ResultsDistribution.DomainName}"
+  AppsUrl:
+    Description: Base URL for /code output files (bookmarks sign-in required)
+    Value: !Sub "https://${AppsApiId}.execute-api.${AWS::Region}.amazonaws.com/kiro/"
   ResultsBucketName:
     Value: !Ref ResultsBucket
   CodeRuntimeArn:

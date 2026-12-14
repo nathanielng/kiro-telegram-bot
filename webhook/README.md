@@ -12,8 +12,9 @@ Telegram ──webhook──> q7-bot Lambda (Function URL)
                         ├─ /save /list /search /delete /web ──> DynamoDB
                         └─ /code ──async──> kirobot-code-worker Lambda (up to 15 min)
                                               └─> AgentCore runtime kirobot_code (kiro-cli)
-                                                    └─> files ──> S3 kirobot-out-* ──> CloudFront
+                                                    └─> files ──> S3 kirobot-out-* (private)
                                               <── reply + file links ──┘
+Browser ──> <bookmarks API>/kiro/<job>/<file> ──> kirobot-apps Lambda (bookmarks sign-in) ──> S3
 GitHub push ──> CodePipeline q7-bot-pipeline ──> CodeBuild (tests, image, package) ──> CloudFormation q7-bot
 ```
 
@@ -29,6 +30,7 @@ GitHub push ──> CodePipeline q7-bot-pipeline ──> CodeBuild (tests, image
 | Allowed chat ID | SSM String `<prefix>/CHAT_ID` | Copied into the Lambda env var `TELEGRAM_CHAT_ID` at deploy |
 | Kiro API key | SSM SecureString `<prefix>/KIRO_API_KEY` | Read only by the `/code` runtime |
 | Chat model ID | SSM String `<prefix>/MODEL_ID` | Set by `/model`; warm Lambdas re-read it within 60s |
+| Private file server | SSM Strings `<prefix>/APPS_API_ID`, `APPS_USER_POOL_ID`, `APPS_CLIENT_ID`, `APPS_AUTH_USER` | The agentic-bookmarks API and Cognito sign-in (see /code) |
 
 `<prefix>` is `/q7bot` for this deployment. Each role can read only the parameters it needs: the webhook
 reads TELEGRAM_TOKEN, WEBHOOK_SECRET and MODEL_ID and may write only MODEL_ID; the worker reads TELEGRAM_TOKEN;
@@ -56,10 +58,16 @@ Items live in DynamoDB (`chat` + `id`), kept if the stack is deleted.
 | `minimax` (default) | MiniMax M2.5 | `minimax.minimax-m2.5` | $0.30 / $1.20 | $0.0011 |
 | `glm` | GLM 5 | `zai.glm-5` | $1.00 / $3.20 | $0.0031 |
 | `kimi` | Kimi K3 | `global.moonshotai.kimi-k3` (global inference profile) | $3.00 / $15.00 | $0.0135 |
+| `sonnet` | Claude Sonnet 5.5 | `global.anthropic.claude-sonnet-5-5` | $2.00 / $10.00 | $0.0090 |
+| `haiku` | Claude Haiku 5.5 | `global.anthropic.claude-haiku-5-5` | $0.10 / $0.50 | $0.0005 |
 
 \*500 input and 800 output tokens. Prices are on-demand standard tier, checked 2026-12-14. MiniMax and
 GLM are from the AWS Price List API. Kimi K3 is not in it yet, so its price is a third-party listing for
 the global profile (the `us.` profile is listed 10% higher); check it on the Bedrock pricing page.
+**`sonnet` and `haiku` are billed through AWS Marketplace** (Anthropic), not as Bedrock usage, and are not
+in the Price List API: their prices are Anthropic's list prices (Haiku's applies to prompts up to 100k
+tokens). If the account has not accepted the Marketplace offer for a model, its replies fail until an
+admin does. `/model` shows the warning, and neither has been tested from this bot.
 GLM 5.3 and 5.4 are listed in us-east-1 but this account gets "not available for this account", so `glm`
 is GLM 5. The catalogue is `src/models.py`; add a model there after checking it answers in us-east-1.
 
@@ -87,13 +95,26 @@ update is logged and never stops a reply. Counters are not deleted; each is one 
 - **Limits.** Only the configured chat ID. Prompt up to 4000 characters. A job stops after
   `KiroTimeoutSeconds` (600). At most 3 jobs at once (worker reserved concurrency). No retries, so a
   failed job is never run twice.
-- **Outputs.** Files created or changed during a job are copied to
-  `s3://kirobot-out-<account>-<region>/<job id>/` and linked as `https://<cloudfront domain>/<job id>/<file>`.
-  At most 30 files, 5 MB each, 20 MB per job; anything over is listed as "Not published" with the reason.
-  Links are public but unguessable (random job id) and expire after 90 days.
-- **Served HTML.** CloudFront adds a CSP that blocks `fetch`, forms and external resources, so a
-  generated page cannot send data anywhere. A page that loads a library from a CDN will not work; ask
-  Kiro to keep everything in one file. Types a browser should not render are served as downloads.
+- **Outputs are private.** Files created or changed during a job are copied to the private bucket
+  `s3://kirobot-out-<account>-<region>/<job id>/` and linked as
+  `https://<bookmarks API>/kiro/<job id>/<file>`. At most 30 files, 4 MB each, 20 MB per job; anything over
+  is listed as "Not published" with the reason. Files are deleted after 90 days.
+- **Sign-in.** `kirobot-apps` (`src/apps.py`) serves those links, on the agentic-bookmarks HTTP API
+  (route `GET /kiro/{proxy+}`), only to the bookmarks app's signed-in user. It reads that app's
+  `__Host-bmk_session` cookie (Cognito's ID token) and checks it the way `travel-korea/cloud` does:
+  signature against the user pool's keys, issuer, audience, expiry, and that it is `APPS_AUTH_USER`.
+  Without a valid session it redirects to the bookmarks sign-in, which returns you to the bookmarks
+  home page afterwards, so tap the link again. Sessions last 12 hours.
+- **Sandboxed pages.** The pages share an origin with the bookmarks app, so every response has a CSP
+  with `sandbox` (no `allow-same-origin`): a page runs in an opaque origin and cannot call the bookmarks
+  API with your cookie or read its pages. `connect-src` and `form-action` are `'none'`, so it cannot send
+  data anywhere. In exchange, pages must be one self-contained HTML file (linked CSS/JS, CDN scripts and
+  web fonts do not load) and have no browser storage (`localStorage` throws). The steering tells Kiro this,
+  and to offer JSON export/import when you want to keep data. PDFs are served without the sandbox so the
+  browser's viewer works; files a browser should not render are downloads.
+- **Depends on agentic-bookmarks.** The route lives on that app's API, and the four values come from
+  SSM `/q7bot/APPS_API_ID`, `APPS_USER_POOL_ID`, `APPS_CLIENT_ID`, `APPS_AUTH_USER` (copied from the
+  `bmk-web` function's settings). If that API is recreated, update them and re-deploy.
 - **The Kiro key.** The runtime reads it from SSM into memory on first use. Kiro has no shell and the
   steering forbids reading secrets, but its file-read tool could still read the process environment if
   a prompt hidden in a web page convinced it to. Keep `/code` limited to your own chat.
@@ -167,7 +188,8 @@ One-time setup, by hand:
 
 - `infra/`    `template.yaml` (the app stack) and `pipeline.yaml` (CodePipeline, ECR, deploy roles)
 - `src/`      Lambda code: `lambda_function.py` (webhook), `worker.py` (/code), `tgapi.py` (Telegram),
-              `store.py` (DynamoDB and SSM), `models.py` (chat model catalogue and prices), `web.py` (web UI)
+              `store.py` (DynamoDB and SSM), `models.py` (chat model catalogue and prices), `web.py` (web UI),
+              `apps.py` (private /code file server; built with pyjwt into `build/apps` by the buildspec)
 - `runtime/`  Kiro container for AgentCore: `Dockerfile`, `server.py`, `agent/code.json`, `steering/code.md`
 - `tests/`    offline unit tests: `python -m unittest discover -s webhook/tests` (from the repo root)
 - `scripts/`  `deploy.py set-webhook`
@@ -181,7 +203,7 @@ else in the account. Kiro credits used by `/code` are billed by your Kiro plan, 
 
 **Fixed monthly cost (no messages at all): about $0.05.** Nothing in the stack bills while idle except
 storage: the ECR runtime images (about 0.25 to 0.7 GB at $0.10/GB-month; layers are shared and the
-lifecycle rule keeps 10 images) and a few KB of S3, DynamoDB and logs. Lambda, AgentCore, CloudFront,
+lifecycle rule keeps 10 images) and a few KB of S3, DynamoDB and logs. Lambda, AgentCore, API Gateway,
 DynamoDB on-demand and CodePipeline V2 charge only per use. The SSM parameters are standard tier (free).
 There is no Secrets Manager secret, NAT gateway, WAF or load balancer.
 
@@ -191,7 +213,7 @@ There is no Secrets Manager secret, NAT gateway, WAF or load balancer.
 |---|---|---|
 | Chat message (500 tokens in, 800 out) | the model's tokens (see Chat models: $0.0011 MiniMax, $0.0031 GLM 5, $0.0135 Kimi K3); Lambda 256 MB about 1 s | $0.001 to $0.014 |
 | `/code` job | AgentCore runtime (Arm, V2): $0.1276/vCPU-hour + $0.0169/GB-hour, per second; worker Lambda 256 MB for the job's length | $0.0005 to $0.015 |
-| `/code` output files | S3 $0.025/GB-month (deleted after 90 days); CloudFront $0.12/GB + $0.012 per 10k requests | under $0.001 |
+| `/code` output files | S3 $0.025/GB-month (deleted after 90 days); each view is one API Gateway HTTP API request ($1.25 per 1M in Singapore) and one short Lambda call | under $0.001 |
 | `/save`, `/list`, `/search` | DynamoDB on-demand: $0.71 per 1M writes, $0.1425 per 1M reads | under $0.00001 |
 | Deploy without a runtime change | CodeBuild Arm small $0.004/min (about 1 to 2 min) + CodePipeline V2 $0.002 per action-minute | about $0.01 |
 | Deploy with a runtime image rebuild | the same, about 6 to 7 min | about $0.04 |
@@ -211,7 +233,7 @@ are done to keep it at the low end.
 | AgentCore runtime | 4 sessions: 0.0058 vCPU-hours, 0.049 GB-hours | $0.0016 |
 | CodeBuild | 30 build minutes (5 builds, 2 failed) | $0.12 |
 | CodePipeline V2 | about 30 action-minutes | $0.06 |
-| ECR, S3, DynamoDB, logs, CloudFront | storage and a few requests | about $0.05 |
+| ECR, S3, DynamoDB, logs, CloudFront (since removed) | storage and a few requests | about $0.05 |
 | **Total** | | **about $0.23** |
 
 Almost all of it is the one-off deploys while `/code` was built. A typical month of light use
@@ -225,6 +247,6 @@ To see actual cost per resource, activate the `app` tag as a cost allocation tag
 
 `/code` resources use the `ResourcePrefix` parameter (default `kirobot`): worker `kirobot-code-worker`,
 runtime `kirobot_code` (AgentCore names cannot contain hyphens), bucket `kirobot-out-<account>-<region>`,
-ECR repo `kirobot-code-runtime`, CloudFront `kirobot-out-oac` and `kirobot-out-headers`. The original bot
+ECR repo `kirobot-code-runtime`, file server `kirobot-apps`. The original bot
 keeps its names (`q7-bot`, `q7bot-items`, `/q7bot/*`), since renaming would recreate them. The stack
 tags every resource `app=kirobot`, so the Tag Editor lists them all.

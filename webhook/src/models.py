@@ -7,14 +7,26 @@ then add a line. The Lambda role already allows any foundation model and inferen
 """
 
 MODELS = {
-    "minimax": {"id": "minimax.minimax-m2.5", "name": "MiniMax M2.5", "in": 0.30, "out": 1.20,
-                "source": "AWS Price List API"},
     "kimi": {"id": "global.moonshotai.kimi-k3", "name": "Kimi K3", "in": 3.00, "out": 15.00,
              "source": "not in the AWS Price List API yet; third-party listing for the global profile"},
     # GLM 5.3 and 5.4 are listed in us-east-1 but return "not available for this account", so GLM 5 it is.
     "glm": {"id": "zai.glm-5", "name": "GLM 5", "in": 1.00, "out": 3.20,
             "source": "AWS Price List API"},
+    "minimax": {"id": "minimax.minimax-m2.5", "name": "MiniMax M2.5", "in": 0.30, "out": 1.20,
+                "source": "AWS Price List API"},
+    # Anthropic models on Bedrock are sold through AWS Marketplace: charges show up as Marketplace, not
+    # Bedrock, and an admin may first have to accept the offer (the first call fails until then).
+    # Not tested from this bot. Prices: not in the AWS Price List API; see "source".
+    "sonnet": {"id": "global.anthropic.claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "in": 2.00, "out": 10.00,
+               "source": "Anthropic list price and a third-party listing for the Bedrock global profile",
+               "marketplace": True},
+    "haiku": {"id": "global.anthropic.claude-haiku-5-5", "name": "Claude Haiku 5.5", "in": 0.10, "out": 0.50,
+              "source": "Anthropic list price for prompts up to 100k tokens (higher above that)",
+              "marketplace": True},
 }
+
+MARKETPLACE_NOTE = ("Billed through AWS Marketplace (Anthropic), not as Bedrock usage. If the account has not "
+                    "accepted the Marketplace offer for this model yet, replies fail until an admin does.")
 
 TYPICAL_IN, TYPICAL_OUT = 500, 800  # tokens in a typical chat exchange, for the "about $x per reply" line
 

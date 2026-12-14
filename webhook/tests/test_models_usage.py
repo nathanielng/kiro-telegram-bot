@@ -62,6 +62,19 @@ class ModelCommandTests(unittest.TestCase):
         self.param.return_value = KIMI
         self.assertNotIn("Price source", lf.model_command("minimax"))
 
+    def test_anthropic_models_warn_about_marketplace_charges(self):
+        for alias in ("sonnet", "haiku"):
+            with self.subTest(alias):
+                text = lf.model_command(alias)
+                self.assertIn(f"Model ID: {models.MODELS[alias]['id']}", text)
+                self.assertIn("Warning: Billed through AWS Marketplace", text)
+        self.assertIn("[AWS Marketplace charges]", lf.model_command(""))
+        self.assertNotIn("Warning", lf.model_command("glm"))
+
+    def test_help_lists_every_model_and_the_marketplace_ones(self):
+        self.assertIn("/model [kimi|glm|minimax|sonnet|haiku]", lf.HELP)
+        self.assertIn("(sonnet and haiku: AWS Marketplace charges)", lf.HELP)
+
     def test_same_model_and_unknown_model_do_not_write(self):
         self.assertIn("Already using", lf.model_command("minimax"))
         self.assertIn("Unknown model", lf.model_command("gpt-9"))

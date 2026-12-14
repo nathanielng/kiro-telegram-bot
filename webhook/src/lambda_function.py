@@ -27,7 +27,8 @@ HELP = (
     "/web - one-time link to browse your items on the web\n"
     "/code <task> - run a coding task with Kiro (reply to a result to continue it)\n"
     "/code end - reply to a result to close that session\n"
-    "/model [name] - show or change the chat model\n"
+    f"/model [{'|'.join(models.MODELS)}] - show or change the chat model "
+    f"({' and '.join(a for a, m in models.MODELS.items() if m.get('marketplace'))}: AWS Marketplace charges)\n"
     "/usage - tokens and cost per model, this month and last\n"
     "/help - show this message\n\n"
     "Any other text is sent to the AI model."
@@ -44,7 +45,8 @@ def model_command(arg):
         lines = [f"Current model: {current}", "", "Change it with /model <name>:"]
         for alias, m in models.MODELS.items():
             mark = " (current)" if m["id"] == current else ""
-            lines.append(f"{alias}: {m['name']}{mark}, {models.price_line(m)}")
+            extra = " [AWS Marketplace charges]" if m.get("marketplace") else ""
+            lines.append(f"{alias}: {m['name']}{mark}, {models.price_line(m)}{extra}")
         return "\n".join(lines)
     alias, m = models.find(arg)
     if m is None:
@@ -53,7 +55,8 @@ def model_command(arg):
         return f"Already using {m['name']} ({m['id']})."
     store.set_param("MODEL_ID", m["id"])
     return (f"Model changed to {m['name']}.\nModel ID: {m['id']}\nPrice: {models.price_line(m)}"
-            + ("" if m["source"] == "AWS Price List API" else f"\nPrice source: {m['source']}."))
+            + ("" if m["source"] == "AWS Price List API" else f"\nPrice source: {m['source']}.")
+            + (f"\nWarning: {models.MARKETPLACE_NOTE}" if m.get("marketplace") else ""))
 
 
 def month_offset(months_back):

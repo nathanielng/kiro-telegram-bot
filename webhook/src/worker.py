@@ -16,7 +16,7 @@ import store
 import tgapi
 
 RUNTIME_ARN = os.environ.get("RUNTIME_ARN", "")
-DOMAIN = os.environ.get("CLOUDFRONT_DOMAIN", "")
+BASE_URL = os.environ.get("APPS_BASE_URL", "").rstrip("/")  # https://<bookmarks API>/kiro
 DEADLINE_S = int(os.environ.get("JOB_DEADLINE_S", "840"))  # Lambda timeout is 900
 MAX_REPLY = 8000  # about two Telegram messages; tgapi.send splits
 _agentcore = None
@@ -71,17 +71,17 @@ def run_job(session, job, prompt, client=None):
     return body
 
 
-def format_reply(result, domain):
-    """Telegram text: Kiro's final message, then one link per published file."""
+def format_reply(result, base_url):
+    """Telegram text: Kiro's final message, then one link per published file (bookmarks sign-in needed)."""
     text = (result.get("reply") or "").strip() or "Done."
     if len(text) > MAX_REPLY or result.get("replyCut"):
         text = text[:MAX_REPLY].rstrip() + "\n(reply cut)"
     out = [text]
     files = result.get("files") or []
     if files:
-        out.append("Files:")
+        out.append("Files (sign in to your bookmarks app to open them):")
         for f in files:
-            out.append(f"https://{domain}/{f['key']}" if domain else f["path"])
+            out.append(f"{base_url}/{f['key']}" if base_url else f["path"])
     for s in result.get("skipped") or []:
         out.append(f"Not published: {s['path']} ({s['why']})")
     return "\n".join(out)
@@ -95,7 +95,7 @@ def handler(event, context):
             store.add_usage(chat, "kiro-cli", seconds=float(result.get("seconds") or 0))
         except Exception as e:  # metering must never stop the reply
             print(f"usage not recorded: {type(e).__name__}: {e}")
-        ids = tgapi.send(chat, format_reply(result, DOMAIN))
+        ids = tgapi.send(chat, format_reply(result, BASE_URL))
     except JobError as e:
         print(f"job {job} failed: {e}")
         ids = tgapi.send(chat, f"/code failed: {str(e)[:500]}")

@@ -4,7 +4,7 @@ version: 0.2
 phases:
   install:
     commands:
-      - pip install --quiet cfn-lint boto3
+      - pip install --quiet cfn-lint boto3 "pyjwt[crypto]==2.15.1"
   build:
     commands:
       # 1. Checks
@@ -24,7 +24,13 @@ phases:
           docker build --platform linux/arm64 -t "$IMAGE" webhook/runtime
           docker push "$IMAGE"
         fi
-      # 3. Package the Lambda code and deploy the app stack through the CloudFormation service role.
+      # 3. The private file server needs pyjwt[crypto] (native code), built for the Lambda's arm64 runtime.
+      - rm -rf webhook/build/apps
+      - >-
+        pip install --quiet --target webhook/build/apps --platform manylinux2014_aarch64
+        --implementation cp --python-version 3.13 --only-binary=:all: "pyjwt[crypto]==2.15.1"
+      - cp webhook/src/apps.py webhook/build/apps/
+      # 4. Package the Lambda code and deploy the app stack through the CloudFormation service role.
       - >-
         aws cloudformation package
         --template-file webhook/infra/template.yaml

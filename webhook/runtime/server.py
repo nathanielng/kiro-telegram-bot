@@ -3,7 +3,8 @@
 HTTP contract: GET /ping and POST /invocations on :8080. One AgentCore session is one microVM, so this
 process serves one workspace. Kiro runs headless with the `code` agent (file read/write and web search;
 shell denied). After each run, files that were created or changed in the workspace are copied to the
-results bucket under <jobId>/ and listed in the reply. The bucket is served by CloudFront.
+results bucket under <jobId>/ and listed in the reply. The bucket is private; src/apps.py serves it
+to the signed-in bookmarks user.
 
 The 0.0.0.0 bind is required by the AgentCore Runtime contract. The container publishes no port; the
 only way in is InvokeAgentRuntime, which needs SigV4 (IAM) auth.
@@ -34,7 +35,7 @@ KIRO_TIMEOUT_S = int(os.environ.get("KIRO_TIMEOUT_S", "600"))
 AGENT = "code"
 MAX_PROMPT_CHARS = 4000
 MAX_REPLY_CHARS = 8000
-MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 30, 5_000_000, 20_000_000
+MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 30, 4_000_000, 20_000_000  # apps.py serves at most 4.5 MB
 JOB_RE = re.compile(r"^[0-9a-f]{16}$")
 
 # Types the browser may render. Anything else is served as a download.
@@ -109,7 +110,7 @@ def publish(job_id: str, before: dict, after: dict, s3=None) -> dict:
         if len(files) >= MAX_FILES:
             skipped.append({"path": rel, "why": f"more than {MAX_FILES} files"})
         elif size > MAX_FILE_BYTES:
-            skipped.append({"path": rel, "why": "file over 5 MB"})
+            skipped.append({"path": rel, "why": "file over 4 MB"})
         elif total + size > MAX_TOTAL_BYTES:
             skipped.append({"path": rel, "why": "total size over 20 MB"})
         else:

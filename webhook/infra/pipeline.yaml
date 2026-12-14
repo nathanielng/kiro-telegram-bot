@@ -39,6 +39,10 @@ Parameters:
     Type: String
     Default: minimax.minimax-m2.5
     Description: Initial model ID. Later edits to SSM MODEL_ID are kept unless this value changes.
+  AppsApiId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /q7bot/APPS_API_ID
+    Description: The bookmarks app's HTTP API that /kiro/* is added to (see infra/template.yaml).
   ResourcePrefix:
     Type: String
     Default: kirobot
@@ -108,6 +112,8 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}:*"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-code-worker"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-code-worker:*"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-apps"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-apps:*"
               - Effect: Allow
                 Action: "s3:GetObject"
                 Resource: !Sub "${ArtifactBucket.Arn}/*"
@@ -147,12 +153,14 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeWorkerRole-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeRuntimeRole-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-AppsRole-*"
               - Effect: Allow
                 Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
                 Resource:
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeWorkerRole-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeRuntimeRole-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-AppsRole-*"
                 Condition:
                   ArnEquals:
                     "iam:PolicyARN": !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
@@ -161,6 +169,7 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeWorkerRole-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-AppsRole-*"
                 Condition:
                   StringEquals: { "iam:PassedToService": lambda.amazonaws.com }
               - Effect: Allow
@@ -183,6 +192,7 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}*"
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ResourcePrefix}-code-worker*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ResourcePrefix}-apps*"
               - Effect: Allow
                 Action: [logs:DescribeLogGroups, logs:DescribeResourcePolicies]
                 Resource: "*"
@@ -192,9 +202,22 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}"
                   - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}/*"
+              # Kept so CloudFormation can delete the old /code CloudFront distribution. Remove once it is gone.
               - Effect: Allow
                 Action: "cloudfront:*"
-                Resource: "*"   # distribution, OAC and policy ids do not exist before they are created
+                Resource: "*"
+              # /kiro/* route and integration on the bookmarks API. Scoped to that API, but it is shared with
+              # the bookmarks app, so this role could also change that app's routes.
+              - Effect: Allow
+                Action: [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:DELETE]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${AppsApiId}/integrations"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${AppsApiId}/integrations/*"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${AppsApiId}/routes"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${AppsApiId}/routes/*"
+              - Effect: Allow
+                Action: apigateway:GET
+                Resource: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${AppsApiId}"
               - Effect: Allow
                 Action: "bedrock-agentcore:*"
                 Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"

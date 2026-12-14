@@ -85,7 +85,7 @@ class PublishTests(unittest.TestCase):
         out = server.publish("c" * 16, {}, server.snapshot(server.WORK), s3)
         self.assertEqual(len(out["files"]), server.MAX_FILES)
         reasons = {s["path"]: s["why"] for s in out["skipped"]}
-        self.assertEqual(reasons["big.bin"], "file over 5 MB")
+        self.assertEqual(reasons["big.bin"], "file over 4 MB")
         self.assertEqual(len(out["skipped"]), 3)
 
     def test_no_bucket_publishes_nothing(self):
@@ -163,9 +163,9 @@ class WorkerTests(unittest.TestCase):
     def test_reply_lists_links_and_skipped_files(self):
         text = worker.format_reply(
             {"reply": "Built it.", "files": [{"path": "a b.html", "key": "j/a_b.html"}],
-             "skipped": [{"path": "huge.bin", "why": "file over 5 MB"}]}, "d1.cloudfront.net")
-        self.assertEqual(text, "Built it.\nFiles:\nhttps://d1.cloudfront.net/j/a_b.html\n"
-                               "Not published: huge.bin (file over 5 MB)")
+             "skipped": [{"path": "huge.bin", "why": "file over 4 MB"}]}, "https://api.example/kiro")
+        self.assertEqual(text, "Built it.\nFiles (sign in to your bookmarks app to open them):\n"
+                               "https://api.example/kiro/j/a_b.html\nNot published: huge.bin (file over 4 MB)")
 
     def test_long_reply_is_cut(self):
         text = worker.format_reply({"reply": "x" * 5000, "files": []}, "d")
