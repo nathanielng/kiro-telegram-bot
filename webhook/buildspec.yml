@@ -4,11 +4,27 @@ version: 0.2
 phases:
   install:
     commands:
-      - pip install --quiet cfn-lint
+      - pip install --quiet cfn-lint boto3
   build:
     commands:
+      # 1. Checks
       - cfn-lint webhook/infra/template.yaml --ignore-checks W3002
-      - python -m compileall -q webhook/src
+      - cfn-lint webhook/infra/pipeline.yaml
+      - python -m unittest discover -s webhook/tests
+      # 2. Kiro runtime image. The tag is a hash of webhook/runtime, so an unchanged runtime is not rebuilt
+      #    and the AgentCore runtime is not updated.
+      - TAG=$(find webhook/runtime -type f | sort | xargs sha256sum | sha256sum | cut -c1-12)
+      - IMAGE="$ECR_REPO_URI:$TAG"
+      - echo "runtime image $IMAGE"
+      - |
+        if aws ecr describe-images --repository-name "$ECR_REPO" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+          echo "image already in ECR, skipping build"
+        else
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR_REPO_URI%%/*}"
+          docker build --platform linux/arm64 -t "$IMAGE" webhook/runtime
+          docker push "$IMAGE"
+        fi
+      # 3. Package the Lambda code and deploy the app stack through the CloudFormation service role.
       - >-
         aws cloudformation package
         --template-file webhook/infra/template.yaml
@@ -21,6 +37,7 @@ phases:
         --role-arn "$CFN_ROLE"
         --capabilities CAPABILITY_IAM
         --no-fail-on-empty-changeset
+        --tags "app=$RESOURCE_PREFIX"
         --parameter-overrides
         "FunctionName=$FUNCTION_NAME"
         "SsmPrefix=$SSM_PREFIX"
@@ -28,3 +45,7 @@ phases:
         "TableName=$TABLE_NAME"
         "BedrockRegion=$BEDROCK_REGION"
         "ModelId=$MODEL_ID"
+        "ResourcePrefix=$RESOURCE_PREFIX"
+        "RuntimeImageUri=$IMAGE"
+        "EcrRepositoryName=$ECR_REPO"
+        "KiroApiKeySecretName=$KIRO_SECRET_NAME"

@@ -74,3 +74,25 @@ def claim_nonce(nonce, expires_at):
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return False
         raise
+
+
+# /code sessions. Each Telegram message the worker sends maps to the AgentCore session that produced
+# it, so replying to one continues that session. The partition key differs from a chat's items, so
+# /list and /search never see these rows.
+CODE_TTL_S = 14 * 86400
+
+
+def _code_pk(chat):
+    return f"_code#{chat}"
+
+
+def put_code_messages(chat, message_ids, session):
+    expires = int(time.time()) + CODE_TTL_S
+    for mid in message_ids:
+        _table.put_item(Item={"chat": _code_pk(chat), "id": str(mid), "session": session, "ttl": expires})
+
+
+def code_session(chat, message_id):
+    """The AgentCore session id for a Telegram message id, or None."""
+    r = _table.get_item(Key={"chat": _code_pk(chat), "id": str(message_id)})
+    return r.get("Item", {}).get("session")

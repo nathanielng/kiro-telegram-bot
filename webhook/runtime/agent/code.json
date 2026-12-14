@@ -1,0 +1,20 @@
+{
+  "name": "code",
+  "description": "General coding and writing helper for the Telegram /code command. File read/write and web search only.",
+  "prompt": "Follow the /code steering exactly. Work only in the current directory.",
+  "tools": ["read", "write", "web_search"],
+  "allowedTools": ["read", "write", "web_search"],
+  "resources": ["file://.kiro/steering/code.md"],
+  "hooks": [],
+  "permissions": {
+    "rules": [
+      { "capability": "fs_read", "effect": "allow" },
+      { "capability": "fs_write", "effect": "allow" },
+      { "capability": "web_search", "effect": "allow" },
+      { "capability": "shell", "effect": "deny" },
+      { "capability": "web_fetch", "effect": "deny" },
+      { "capability": "subagent", "effect": "deny" },
+      { "capability": "mcp", "effect": "deny" }
+    ]
+  }
+}

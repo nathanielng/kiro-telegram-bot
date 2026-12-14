@@ -29,6 +29,28 @@ Parameters:
   TimeoutSeconds:
     Type: Number
     Default: 60
+  ResourcePrefix:
+    Type: String
+    Default: kirobot
+    AllowedPattern: "^[a-z][a-z0-9]{1,15}$"
+    Description: >-
+      Name prefix for the /code resources (worker, runtime, bucket, CloudFront), so they are easy to
+      find. Lowercase letters and digits only: AgentCore runtime names do not allow hyphens.
+  RuntimeImageUri:
+    Type: String
+    Description: ECR image URI (with tag) of the Kiro runtime container, built by the pipeline.
+  EcrRepositoryName:
+    Type: String
+    Default: kirobot-code-runtime
+    Description: ECR repository that holds the runtime image (the runtime role may pull from it).
+  KiroApiKeySecretName:
+    Type: String
+    Default: kiro-api-key
+    Description: Secrets Manager secret that holds the Kiro API key (created by another stack).
+  KiroTimeoutSeconds:
+    Type: Number
+    Default: 600
+    Description: How long one /code job may run before the wrapper stops Kiro.
 
 Resources:
   ModelIdParam:
@@ -86,9 +108,18 @@ Resources:
               - Effect: Allow
                 Action:
                   - dynamodb:PutItem
+                  - dynamodb:GetItem
                   - dynamodb:Query
                   - dynamodb:DeleteItem
                 Resource: !GetAtt ItemsTable.Arn
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt CodeWorker.Arn
+              - Effect: Allow
+                Action: bedrock-agentcore:StopRuntimeSession
+                Resource:
+                  - !GetAtt CodeRuntime.AgentRuntimeArn
+                  - !Sub "${CodeRuntime.AgentRuntimeArn}/runtime-endpoint/*"
               # Inference profiles in the Bedrock region, plus foundation models
               # in whichever region ends up serving the request.
               - Effect: Allow
@@ -113,6 +144,8 @@ Resources:
           BEDROCK_REGION: !Ref BedrockRegion
           TABLE_NAME: !Ref ItemsTable
           TELEGRAM_CHAT_ID: !Ref ChatId
+          WORKER_FUNCTION: !Ref CodeWorker
+          RUNTIME_ARN: !GetAtt CodeRuntime.AgentRuntimeArn
       # `aws cloudformation package` zips ../src, uploads it, and rewrites this to an S3 location.
       Code: ../src
 
@@ -138,6 +171,231 @@ Resources:
       Principal: "*"
       InvokedViaFunctionUrl: true
 
+  # ================================================================ /code
+  # Telegram /code -> webhook Lambda -> CodeWorker (async) -> AgentCore runtime (Kiro CLI)
+  #   -> files copied to ResultsBucket -> served by CloudFront -> links sent back in Telegram.
+
+  ResultsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - { Id: expire-outputs, Status: Enabled, ExpirationInDays: 90 }
+
+  ResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ResultsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt ResultsBucket.Arn, !Sub "${ResultsBucket.Arn}/*"]
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${ResultsBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                "AWS:SourceArn": !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ResultsDistribution}"
+
+  ResultsOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ResourcePrefix}-out-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Generated pages are served from this domain, so they must not be able to call out: connect-src
+  # and form-action are blocked, which stops a page from sending data anywhere.
+  ResultsHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${ResourcePrefix}-out-headers"
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: "default-src 'self' data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'"
+          ContentTypeOptions: { Override: true }
+          ReferrerPolicy: { Override: true, ReferrerPolicy: no-referrer }
+          StrictTransportSecurity: { Override: true, AccessControlMaxAgeSec: 31536000 }
+
+  ResultsDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ResourcePrefix}: /code outputs"
+        PriceClass: PriceClass_200
+        HttpVersion: http2
+        Origins:
+          - Id: results
+            DomainName: !GetAtt ResultsBucket.RegionalDomainName
+            S3OriginConfig: { OriginAccessIdentity: "" }
+            OriginAccessControlId: !GetAtt ResultsOac.Id
+        DefaultCacheBehavior:
+          TargetOriginId: results
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          # Managed policy CachingOptimized. Every job writes to a new path, so caching is safe.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref ResultsHeaders
+          Compress: true
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  CodeRuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" }
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DescribeLogStreams, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+              - Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: "*"
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals: { "cloudwatch:namespace": bedrock-agentcore }
+              - Effect: Allow
+                Action: [bedrock-agentcore:GetWorkloadAccessToken, bedrock-agentcore:GetWorkloadAccessTokenForJWT]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}"
+              # The Kiro API key. Kiro runs without a shell, but it still shares this microVM.
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue  # pragma: allowlist secret
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${KiroApiKeySecretName}-*"
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${ResultsBucket.Arn}/*"
+
+  CodeRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Sub "${ResourcePrefix}_code"
+      Description: Kiro CLI for the Telegram /code command (file read/write and web search, no shell).
+      RoleArn: !GetAtt CodeRuntimeRole.Arn
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref RuntimeImageUri
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      ProtocolConfiguration: HTTP
+      LifecycleConfiguration:
+        IdleRuntimeSessionTimeout: 1800
+        MaxLifetime: 7200
+      EnvironmentVariables:
+        KIRO_API_KEY_SECRET: !Ref KiroApiKeySecretName
+        KIRO_TIMEOUT_S: !Ref KiroTimeoutSeconds
+        RESULTS_BUCKET: !Ref ResultsBucket
+        APP_REGION: !Ref "AWS::Region"
+
+  CodeWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ResourcePrefix}-code-worker"
+      RetentionInDays: 30
+
+  CodeWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/TELEGRAM_TOKEN"
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt ItemsTable.Arn
+              - Effect: Allow
+                Action: bedrock-agentcore:InvokeAgentRuntime
+                Resource:
+                  - !GetAtt CodeRuntime.AgentRuntimeArn
+                  - !Sub "${CodeRuntime.AgentRuntimeArn}/runtime-endpoint/*"
+
+  CodeWorker:
+    Type: AWS::Lambda::Function
+    DependsOn: CodeWorkerLogGroup
+    Properties:
+      FunctionName: !Sub "${ResourcePrefix}-code-worker"
+      Description: Runs one /code job on the AgentCore Kiro runtime and replies in Telegram.
+      Runtime: python3.13
+      Handler: worker.handler
+      Role: !GetAtt CodeWorkerRole.Arn
+      Timeout: 900
+      MemorySize: 256
+      # One job at a time is plenty for one user, and it caps what a flood of /code messages can cost.
+      ReservedConcurrentExecutions: 3
+      Environment:
+        Variables:
+          SSM_PREFIX: !Ref SsmPrefix
+          TABLE_NAME: !Ref ItemsTable
+          RUNTIME_ARN: !GetAtt CodeRuntime.AgentRuntimeArn
+          CLOUDFRONT_DOMAIN: !GetAtt ResultsDistribution.DomainName
+      Code: ../src
+
+  CodeWorkerEventConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref CodeWorker
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0   # a retry would start the same Kiro job twice
+
 Outputs:
   FunctionUrl:
     Value: !GetAtt FunctionUrl.FunctionUrl
@@ -145,3 +403,12 @@ Outputs:
     Value: !GetAtt ItemsTable.Arn
   FunctionArn:
     Value: !GetAtt Function.Arn
+  ResultsUrl:
+    Description: Base URL for /code output files
+    Value: !Sub "https://${ResultsDistribution.DomainName}"
+  ResultsBucketName:
+    Value: !Ref ResultsBucket
+  CodeRuntimeArn:
+    Value: !GetAtt CodeRuntime.AgentRuntimeArn
+  CodeWorkerName:
+    Value: !Ref CodeWorker

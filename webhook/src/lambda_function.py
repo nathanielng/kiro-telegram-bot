@@ -2,17 +2,20 @@
 import hmac
 import json
 import os
-import threading
-import urllib.request
+import uuid
 
 import boto3
 
 import store
 import web
+from tgapi import send, while_typing
 
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 bedrock = boto3.client("bedrock-runtime", region_name=os.environ.get("BEDROCK_REGION") or None)
-CHUNK, MAX_PARTS = 4000, 8  # Telegram allows 4096 characters per message
+WORKER = os.environ.get("WORKER_FUNCTION", "")
+RUNTIME_ARN = os.environ.get("RUNTIME_ARN", "")
+MAX_CODE_PROMPT = 4000
+_lambda = boto3.client("lambda")
 HELP = (
     "Commands\n"
     "/save <text or url> #tags - save an item\n"
@@ -20,60 +23,11 @@ HELP = (
     "/search <words> - items that contain every word\n"
     "/delete <id> - delete an item by its id\n"
     "/web - one-time link to browse your items on the web\n"
+    "/code <task> - run a coding task with Kiro (reply to a result to continue it)\n"
+    "/code end - reply to a result to close that session\n"
     "/help - show this message\n\n"
     "Any other text is sent to the AI model."
 )
-
-
-def tg(method, payload):
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{store.param('TELEGRAM_TOKEN')}/{method}",
-        json.dumps(payload).encode(), {"Content-Type": "application/json"})
-    urllib.request.urlopen(req, timeout=10).read()
-
-
-def split_text(text, size=CHUNK):
-    """Cut at a newline (or space) near the limit so words stay whole."""
-    parts = []
-    while len(text) > size:
-        cut = max(text.rfind("\n", 0, size), text.rfind(" ", 0, size))
-        cut = cut if cut > size // 2 else size
-        parts.append(text[:cut].rstrip())
-        text = text[cut:].lstrip()
-    return parts + [text]
-
-
-def send(chat_id, text):
-    parts = split_text(text)
-    if len(parts) > MAX_PARTS:
-        parts = parts[:MAX_PARTS - 1] + ["(output cut: too long)"]
-    for n, part in enumerate(parts, 1):
-        if len(parts) > 1:
-            part = f"[{n}/{len(parts)}]\n{part}"
-        tg("sendMessage", {"chat_id": chat_id, "text": part,
-                           "link_preview_options": {"is_disabled": True}})
-
-
-def while_typing(chat_id, fn, *args):
-    """Show 'typing...' in Telegram until fn returns. The indicator lasts about 5s,
-    so it is renewed every 4s. It shows no message and leaves nothing to clean up."""
-    stop = threading.Event()
-
-    def loop():
-        while not stop.is_set():
-            try:
-                tg("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-            except Exception as e:
-                print(f"typing indicator failed: {type(e).__name__}")
-            stop.wait(4)
-
-    t = threading.Thread(target=loop, daemon=True)
-    t.start()
-    try:
-        return fn(*args)
-    finally:
-        stop.set()
-        t.join(timeout=5)
 
 
 def line(i):
@@ -100,6 +54,35 @@ def command(chat, cmd, arg, host):
     return HELP
 
 
+def code_command(chat, arg, msg):
+    """Start or continue a Kiro job. The work runs in the worker Lambda, which replies when done."""
+    if not WORKER:
+        return "/code is not configured."
+    replied = (msg.get("reply_to_message") or {}).get("message_id")
+    session = store.code_session(chat, replied) if replied else None
+    if arg.lower() == "end":
+        if not session:
+            return "Reply to a /code result to close its session."
+        try:
+            boto3.client("bedrock-agentcore").stop_runtime_session(
+                agentRuntimeArn=RUNTIME_ARN, runtimeSessionId=session, qualifier="DEFAULT")
+        except Exception as e:
+            print(f"stop session failed: {type(e).__name__}: {e}")
+            return "Could not close the session. It will expire on its own."
+        return "Session closed."
+    if not arg:
+        return "Usage: /code <task>. Reply to a /code result to continue that session."
+    if len(arg) > MAX_CODE_PROMPT:
+        return f"Task too long ({len(arg)} characters). The limit is {MAX_CODE_PROMPT}."
+    continuing = session is not None
+    # AgentCore session ids must be at least 33 characters.
+    session = session or uuid.uuid4().hex + uuid.uuid4().hex[:8]
+    _lambda.invoke(FunctionName=WORKER, InvocationType="Event", Payload=json.dumps(
+        {"chat": chat, "job": uuid.uuid4().hex[:16], "session": session, "prompt": arg}).encode())
+    return ("Continuing your session. " if continuing else "Started a new session. ") + \
+        "Working on it, I will message you when done."
+
+
 def chat_reply(text):
     r = bedrock.converse(
         modelId=store.param("MODEL_ID"),
@@ -122,8 +105,9 @@ def webhook(event):
             return {"statusCode": 200, "body": "ignored"}
         if text.startswith("/"):
             p = text.split(None, 1)
-            reply = command(chat, p[0].split("@")[0].lower(),
-                            p[1].strip() if len(p) > 1 else "", event["requestContext"]["domainName"])
+            cmd, arg = p[0].split("@")[0].lower(), p[1].strip() if len(p) > 1 else ""
+            reply = (code_command(chat, arg, msg) if cmd == "/code"
+                     else command(chat, cmd, arg, event["requestContext"]["domainName"]))
         else:
             reply = while_typing(chat, chat_reply, text)
         send(chat, reply)

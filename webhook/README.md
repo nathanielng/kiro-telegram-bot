@@ -1,6 +1,7 @@
 # bedrock-lambda
 
-Telegram bot on AWS Lambda. Every message goes straight to Amazon Bedrock.
+Telegram bot on AWS Lambda. Plain messages go to Amazon Bedrock. `/code <task>` runs a Kiro CLI job on
+Amazon Bedrock AgentCore and replies with the result and links to the files it made.
 
 ## Design
 
@@ -11,6 +12,38 @@ Telegram bot on AWS Lambda. Every message goes straight to Amazon Bedrock.
 - Chat ID: Lambda environment variable `TELEGRAM_CHAT_ID`.
 - Infra: CloudFormation in `infra/template.yaml`. Names are parameters.
 
+## /code (Kiro on AgentCore)
+
+```
+Telegram -> webhook Lambda (auth, picks a session) -> worker Lambda (async, up to 15 min)
+         -> AgentCore runtime: kiro-cli (src: runtime/)
+         -> files copied to the results bucket -> CloudFront -> links sent back in Telegram
+```
+
+- `/code <task>` starts a new session. Reply to a `/code` result with `/code <more>` to continue
+  it in the same workspace. `/code end` as a reply closes that session. Idle sessions end after 30
+  minutes (2 hours maximum). Plain text always goes to chat mode, so nothing spends Kiro credits by accident.
+- Kiro runs the `code` agent (`runtime/agent/code.json`): file read, file write and web search.
+  **Shell, web fetch, subagents and MCP are denied.** It cannot run code, so it writes scripts but does
+  not execute them.
+- Only the configured chat ID can use it. The prompt limit is 4000 characters and a job stops after
+  `KiroTimeoutSeconds` (600). At most 3 jobs run at once (worker reserved concurrency).
+- Files created or changed during a job are copied to `s3://<prefix>-out-<account>-<region>/<job id>/`
+  and linked as `https://<cloudfront domain>/<job id>/<file>`. Limits: 30 files, 5 MB each, 20 MB per job.
+  Links are public but unguessable (random job id) and expire after 90 days. HTML is served with a CSP
+  that blocks `fetch`, forms and external resources, so a generated page cannot send data anywhere.
+  A generated page that needs a CDN script will not load.
+- The Kiro API key is read from Secrets Manager (`kiro-api-key`, owned by the QrKiro stack) into
+  the wrapper's memory. Kiro has no shell, but a prompt injected through web search results could still
+  try to make it read its own process environment. Keep `/code` limited to your chat, and treat the
+  key as exposed to anything Kiro can read.
+- The runtime image is built from `runtime/` by the pipeline and tagged with a hash of that folder.
+  It is rebuilt only when `runtime/` changes. kiro-cli is pinned in the Dockerfile.
+
+Everything for `/code` is named with the `ResourcePrefix` parameter (default `kirobot`): worker
+`kirobot-code-worker`, runtime `kirobot_code`, bucket `kirobot-out-<account>-<region>`, ECR repo
+`kirobot-code-runtime`. The stack also tags every resource `app=kirobot`.
+
 ## Local config
 
 Real names (bot name, stack, function, SSM prefix, chat ID) live in
@@ -18,8 +51,11 @@ Real names (bot name, stack, function, SSM prefix, chat ID) live in
 
 ## Layout
 
-- `infra/`  CloudFormation template
-- `src/`    Lambda handler
+- `infra/`    `template.yaml` (the app stack) and `pipeline.yaml` (CodePipeline, ECR, deploy roles)
+- `src/`      Lambda code: `lambda_function.py` (webhook), `worker.py` (/code), `tgapi.py`, `store.py`, `web.py`
+- `runtime/`  Kiro container for AgentCore: `Dockerfile`, `server.py`, `agent/`, `steering/`
+- `tests/`    offline unit tests: `python -m unittest discover -s webhook/tests`
+- `buildspec.yml`  what CodeBuild runs on each push
 
 ## Deploy
 
@@ -47,7 +83,7 @@ it per warm container, so changes apply on the next cold start.
 
 ## Behavior
 
-- Stateless: each message is one Bedrock `converse` call, no history.
+- Chat mode is stateless: each message is one Bedrock `converse` call, no history.
 - Fails closed: empty `TELEGRAM_CHAT_ID` means no replies.
 - Requests without the correct webhook secret header get 403.
 
@@ -58,6 +94,7 @@ it per warm container, so changes apply on the next cold start.
 - `/search <words>`  every word must match (case-insensitive)
 - `/delete <id>`  remove an item by its 8-character id
 - `/web`  one-time sign-in link to the browse site
+- `/code <task>`  run a Kiro job (reply to a result to continue it, `/code end` to close)
 - `/help`  list the commands (also `/start`)
 - Any other text goes to the model.
 

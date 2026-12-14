@@ -39,6 +39,14 @@ Parameters:
     Type: String
     Default: minimax.minimax-m2.5
     Description: Initial model ID. Later edits to SSM MODEL_ID are kept unless this value changes.
+  ResourcePrefix:
+    Type: String
+    Default: kirobot
+    AllowedPattern: "^[a-z][a-z0-9]{1,15}$"
+    Description: Name prefix for the /code resources (see infra/template.yaml). Also the stack tag app=<prefix>.
+  KiroApiKeySecretName:
+    Type: String
+    Default: kiro-api-key
 
 Resources:
   # ---------------------------------------------------------------- artifacts
@@ -68,6 +76,19 @@ Resources:
             Condition:
               Bool: { "aws:SecureTransport": "false" }
 
+  # Holds the Kiro runtime image that CodeBuild builds. The tag is a hash of webhook/runtime, so the
+  # runtime only changes when its files do.
+  RuntimeRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: !Sub "${ResourcePrefix}-code-runtime"
+      ImageScanningConfiguration: { ScanOnPush: true }
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"keep the last 10 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+
   # ---------------------------------------------------------------- CloudFormation service role
   # The only identity a push acts through when it changes the app stack. Scoped to this bot's names.
   CfnServiceRole:
@@ -84,7 +105,9 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: "lambda:*"
-                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${FunctionName}"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ResourcePrefix}-code-worker"
               - Effect: Allow
                 Action: "s3:GetObject"
                 Resource: !Sub "${ArtifactBucket.Arn}/*"
@@ -104,7 +127,9 @@ Resources:
               - Effect: Allow
                 Action: ssm:DescribeParameters
                 Resource: "*"
-              # The app stack's role is unnamed, so CloudFormation names it <stack>-Role-<random>.
+              # The app stack's roles are unnamed, so CloudFormation names them <stack>-<LogicalId>-<random>.
+              # Only these logical IDs are listed. Do not widen this to <stack>-*: that would also match the
+              # pipeline's own roles, and a push could then change its own permissions.
               - Effect: Allow
                 Action:
                   - iam:CreateRole
@@ -118,18 +143,31 @@ Resources:
                   - iam:TagRole
                   - iam:UntagRole
                   - iam:UpdateAssumeRolePolicy
-                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeWorkerRole-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeRuntimeRole-*"
               - Effect: Allow
                 Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
-                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeWorkerRole-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeRuntimeRole-*"
                 Condition:
                   ArnEquals:
                     "iam:PolicyARN": !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
               - Effect: Allow
                 Action: iam:PassRole
-                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-Role-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeWorkerRole-*"
                 Condition:
                   StringEquals: { "iam:PassedToService": lambda.amazonaws.com }
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-CodeRuntimeRole-*"
+                Condition:
+                  StringEquals: { "iam:PassedToService": bedrock-agentcore.amazonaws.com }
               - Effect: Allow
                 Action:
                   - logs:CreateLogGroup
@@ -142,10 +180,24 @@ Resources:
                   - logs:ListTagsLogGroup
                   - logs:AssociateKmsKey
                   - logs:DisassociateKmsKey
-                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}*"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ResourcePrefix}-code-worker*"
               - Effect: Allow
                 Action: [logs:DescribeLogGroups, logs:DescribeResourcePolicies]
                 Resource: "*"
+              # /code: the results bucket, its CloudFront distribution, and the AgentCore runtime.
+              - Effect: Allow
+                Action: "s3:*"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}/*"
+              - Effect: Allow
+                Action: "cloudfront:*"
+                Resource: "*"   # distribution, OAC and policy ids do not exist before they are created
+              - Effect: Allow
+                Action: "bedrock-agentcore:*"
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
 
   # ---------------------------------------------------------------- build
   BuildRole:
@@ -179,6 +231,20 @@ Resources:
               - Effect: Allow
                 Action: iam:PassRole
                 Resource: !GetAtt CfnServiceRole.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt RuntimeRepository.Arn
 
   DeployProject:
     Type: AWS::CodeBuild::Project
@@ -192,6 +258,7 @@ Resources:
         Type: ARM_CONTAINER
         ComputeType: BUILD_GENERAL1_SMALL
         Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        PrivilegedMode: true   # docker build for the Kiro runtime image (arm64, built natively)
         EnvironmentVariables:
           - { Name: APP_STACK, Value: !Ref AppStackName }
           - { Name: ARTIFACT_BUCKET, Value: !Ref ArtifactBucket }
@@ -201,6 +268,10 @@ Resources:
           - { Name: TABLE_NAME, Value: !Ref TableName }
           - { Name: BEDROCK_REGION, Value: !Ref BedrockRegion }
           - { Name: MODEL_ID, Value: !Ref ModelId }
+          - { Name: RESOURCE_PREFIX, Value: !Ref ResourcePrefix }
+          - { Name: ECR_REPO, Value: !Ref RuntimeRepository }
+          - { Name: ECR_REPO_URI, Value: !GetAtt RuntimeRepository.RepositoryUri }
+          - { Name: KIRO_SECRET_NAME, Value: !Ref KiroApiKeySecretName }
 
   # ---------------------------------------------------------------- pipeline
   PipelineRole:
@@ -265,3 +336,5 @@ Outputs:
     Value: !Ref ArtifactBucket
   CfnServiceRoleArn:
     Value: !GetAtt CfnServiceRole.Arn
+  RuntimeRepositoryUri:
+    Value: !GetAtt RuntimeRepository.RepositoryUri
