@@ -28,7 +28,7 @@ Parameters:
     Type: String
     Default: /q7bot
     AllowedPattern: "^/[A-Za-z0-9_.-]+$"
-    Description: SSM prefix (no trailing slash). Must contain CHAT_ID, TELEGRAM_TOKEN and WEBHOOK_SECRET.
+    Description: SSM prefix (no trailing slash). Must contain CHAT_ID, TELEGRAM_TOKEN, WEBHOOK_SECRET and KIRO_API_KEY.
   TableName:
     Type: String
     Default: q7bot-items
@@ -44,9 +44,6 @@ Parameters:
     Default: kirobot
     AllowedPattern: "^[a-z][a-z0-9]{1,15}$"
     Description: Name prefix for the /code resources (see infra/template.yaml). Also the stack tag app=<prefix>.
-  KiroApiKeySecretName:
-    Type: String
-    Default: kiro-api-key
 
 Resources:
   # ---------------------------------------------------------------- artifacts
@@ -274,7 +271,6 @@ Resources:
           - { Name: RESOURCE_PREFIX, Value: !Ref ResourcePrefix }
           - { Name: ECR_REPO, Value: !Ref RuntimeRepository }
           - { Name: ECR_REPO_URI, Value: !GetAtt RuntimeRepository.RepositoryUri }
-          - { Name: KIRO_SECRET_NAME, Value: !Ref KiroApiKeySecretName }
 
   # ---------------------------------------------------------------- pipeline
   PipelineRole:

@@ -89,7 +89,10 @@ def chat_reply(text):
         messages=[{"role": "user", "content": [{"text": text}]}],
         inferenceConfig={"maxTokens": 4096})
     parts = r["output"]["message"]["content"]
-    return "".join(p.get("text", "") for p in parts) or "(empty reply)"
+    text = "".join(p.get("text", "") for p in parts) or "(empty reply)"
+    if r.get("stopReason") == "max_tokens":
+        text += "\n\n(reply cut: the model reached its length limit)"
+    return text
 
 
 def webhook(event):

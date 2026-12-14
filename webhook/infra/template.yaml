@@ -43,10 +43,6 @@ Parameters:
     Type: String
     Default: kirobot-code-runtime
     Description: ECR repository that holds the runtime image (the runtime role may pull from it).
-  KiroApiKeySecretName:
-    Type: String
-    Default: kiro-api-key
-    Description: Secrets Manager secret that holds the Kiro API key (created by another stack).
   KiroTimeoutSeconds:
     Type: Number
     Default: 600
@@ -102,9 +98,13 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
+              # Only what the webhook reads. Not ${SsmPrefix}/*: that also holds KIRO_API_KEY.
               - Effect: Allow
                 Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/*"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/TELEGRAM_TOKEN"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/WEBHOOK_SECRET"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/MODEL_ID"
               - Effect: Allow
                 Action:
                   - dynamodb:PutItem
@@ -305,10 +305,10 @@ Resources:
               - Effect: Allow
                 Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
                 Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${EcrRepositoryName}"
-              # The Kiro API key. Kiro runs without a shell, but it still shares this microVM.
+              # The Kiro API key (SSM SecureString, aws/ssm key). Kiro has no shell, but it shares this microVM.
               - Effect: Allow
-                Action: secretsmanager:GetSecretValue  # pragma: allowlist secret
-                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${KiroApiKeySecretName}-*"
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/KIRO_API_KEY"
               - Effect: Allow
                 Action: s3:PutObject
                 Resource: !Sub "${ResultsBucket.Arn}/*"
@@ -329,7 +329,7 @@ Resources:
         IdleRuntimeSessionTimeout: 1800
         MaxLifetime: 7200
       EnvironmentVariables:
-        KIRO_API_KEY_SECRET: !Ref KiroApiKeySecretName
+        KIRO_API_KEY_PARAM: !Sub "${SsmPrefix}/KIRO_API_KEY"
         KIRO_TIMEOUT_S: !Ref KiroTimeoutSeconds
         RESULTS_BUCKET: !Ref ResultsBucket
         APP_REGION: !Ref "AWS::Region"

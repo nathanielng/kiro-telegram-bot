@@ -18,7 +18,7 @@ import tgapi
 RUNTIME_ARN = os.environ.get("RUNTIME_ARN", "")
 DOMAIN = os.environ.get("CLOUDFRONT_DOMAIN", "")
 DEADLINE_S = int(os.environ.get("JOB_DEADLINE_S", "840"))  # Lambda timeout is 900
-MAX_REPLY = 3000
+MAX_REPLY = 8000  # about two Telegram messages; tgapi.send splits
 _agentcore = None
 
 
@@ -74,8 +74,8 @@ def run_job(session, job, prompt, client=None):
 def format_reply(result, domain):
     """Telegram text: Kiro's final message, then one link per published file."""
     text = (result.get("reply") or "").strip() or "Done."
-    if len(text) > MAX_REPLY:
-        text = text[:MAX_REPLY].rstrip() + "…"
+    if len(text) > MAX_REPLY or result.get("replyCut"):
+        text = text[:MAX_REPLY].rstrip() + "\n(reply cut)"
     out = [text]
     files = result.get("files") or []
     if files:

@@ -27,13 +27,13 @@ import boto3
 
 APP_DIR = Path(os.environ.get("APP_DIR", "/app"))
 WORK = Path(os.environ.get("WORKSPACE", "/home/agent/work"))
-SECRET_NAME = os.environ.get("KIRO_API_KEY_SECRET", "kiro-api-key")
+KEY_PARAM = os.environ.get("KIRO_API_KEY_PARAM", "")
 REGION = os.environ.get("APP_REGION") or os.environ.get("AWS_REGION", "ap-southeast-1")
 RESULTS_BUCKET = os.environ.get("RESULTS_BUCKET", "")
 KIRO_TIMEOUT_S = int(os.environ.get("KIRO_TIMEOUT_S", "600"))
 AGENT = "code"
 MAX_PROMPT_CHARS = 4000
-MAX_REPLY_CHARS = 6000
+MAX_REPLY_CHARS = 8000
 MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES = 30, 5_000_000, 20_000_000
 JOB_RE = re.compile(r"^[0-9a-f]{16}$")
 
@@ -50,12 +50,12 @@ _key_cache: dict = {}
 
 
 def kiro_key() -> str:
-    """Read the Kiro API key from Secrets Manager once per microVM; memory only, never on disk."""
+    """Read the Kiro API key (SSM SecureString) once per microVM; memory only, never on disk."""
     if "v" not in _key_cache:
-        raw = boto3.client("secretsmanager", region_name=REGION).get_secret_value(SecretId=SECRET_NAME)["SecretString"].strip()
-        if raw.startswith("{"):
-            raw = next(v for v in json.loads(raw).values() if isinstance(v, str) and v.startswith("ksk_"))
-        _key_cache["v"] = raw
+        if not KEY_PARAM:
+            raise RuntimeError("KIRO_API_KEY_PARAM is not set")
+        r = boto3.client("ssm", region_name=REGION).get_parameter(Name=KEY_PARAM, WithDecryption=True)
+        _key_cache["v"] = r["Parameter"]["Value"].strip()
     return _key_cache["v"]
 
 
@@ -190,12 +190,14 @@ def run_kiro(job_id: str, prompt: str, on_event=None) -> dict:
     ok = proc.returncode == 0 and status == "success"
     published = publish(job_id, before, snapshot(WORK)) if ok else {"files": [], "skipped": []}
     last = next((x.strip() for x in reversed(segments) if x.strip()), "")
+    reply = (last or final).strip()
     return {
         "ok": ok,
         "exitCode": proc.returncode,
         "resumed": resume,
         "seconds": round(time.monotonic() - start, 1),
-        "reply": (last or final).strip()[:MAX_REPLY_CHARS],
+        "reply": reply[:MAX_REPLY_CHARS],
+        "replyCut": len(reply) > MAX_REPLY_CHARS,
         "files": published["files"],
         "skipped": published["skipped"],
         "toolEvents": tools[-50:],

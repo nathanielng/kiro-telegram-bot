@@ -2,6 +2,10 @@
 
 Telegram bot with dual modes: chat with AWS Bedrock or execute commands via Kiro CLI.
 
+> **Cloud version:** [`webhook/`](webhook/README.md) runs the bot on AWS with no machine to keep on:
+> a Lambda webhook for chat and notes, and `/code` running Kiro CLI on Amazon Bedrock AgentCore, deployed
+> from GitHub by CodePipeline. This top-level README covers the original local, long-polling bot.
+
 ## Features
 
 - **/chat mode**: Send prompts to AWS Bedrock (MiniMax M2.5 by default, configurable via `BEDROCK_MODEL_ID`)
@@ -67,7 +71,7 @@ Edit `.env` with your settings (see Configuration below).
 For single-user mode, you can restrict the bot to only respond to your chat:
 
 ```bash
-export TELEGRAM_API_KEY='your_api_key_here'
+export TELEGRAM_API_KEY='your_api_key_here'  # pragma: allowlist secret
 uv run telegram_bot_init.py
 ```
 

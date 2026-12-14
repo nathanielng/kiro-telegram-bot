@@ -48,4 +48,3 @@ phases:
         "ResourcePrefix=$RESOURCE_PREFIX"
         "RuntimeImageUri=$IMAGE"
         "EcrRepositoryName=$ECR_REPO"
-        "KiroApiKeySecretName=$KIRO_SECRET_NAME"
