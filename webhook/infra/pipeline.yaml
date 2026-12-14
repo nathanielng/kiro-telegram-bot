@@ -196,16 +196,12 @@ Resources:
               - Effect: Allow
                 Action: [logs:DescribeLogGroups, logs:DescribeResourcePolicies]
                 Resource: "*"
-              # /code: the results bucket, its CloudFront distribution, and the AgentCore runtime.
+              # /code: the results bucket and the AgentCore runtime.
               - Effect: Allow
                 Action: "s3:*"
                 Resource:
                   - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}"
                   - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-out-${AWS::AccountId}-${AWS::Region}/*"
-              # Kept so CloudFormation can delete the old /code CloudFront distribution. Remove once it is gone.
-              - Effect: Allow
-                Action: "cloudfront:*"
-                Resource: "*"
               # /kiro/* route and integration on the bookmarks API. Scoped to that API, but it is shared with
               # the bookmarks app, so this role could also change that app's routes.
               - Effect: Allow
